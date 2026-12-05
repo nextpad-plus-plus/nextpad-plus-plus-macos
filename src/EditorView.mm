@@ -4085,8 +4085,15 @@ static NSRegularExpression *nppClickableSchemeRegex(NSString *schemes) {
     BOOL fullbox     = [ud boolForKey:kPrefClickableLinkFullBox];
     int baseStyle  = noUnderline ? INDIC_TEXTFORE : INDIC_PLAIN;
     int hoverStyle = fullbox ? INDIC_FULLBOX : baseStyle;
-    [sci message:SCI_INDICSETSTYLE        wParam:kClickableLinkIndicator lParam:baseStyle];
-    [sci message:SCI_INDICSETHOVERSTYLE   wParam:kClickableLinkIndicator lParam:hoverStyle];
+    // This runs on every update. SCI_INDICSETSTYLE also resets the hover style,
+    // so with a separate hover style (full box) the pair would change the
+    // indicator and change it back each time, and every change invalidates all
+    // line layouts. Set the styles only when they are not already in place.
+    if ([sci message:SCI_INDICGETSTYLE wParam:kClickableLinkIndicator] != baseStyle ||
+        [sci message:SCI_INDICGETHOVERSTYLE wParam:kClickableLinkIndicator] != hoverStyle) {
+        [sci message:SCI_INDICSETSTYLE        wParam:kClickableLinkIndicator lParam:baseStyle];
+        [sci message:SCI_INDICSETHOVERSTYLE   wParam:kClickableLinkIndicator lParam:hoverStyle];
+    }
     [sci message:SCI_INDICSETFORE         wParam:kClickableLinkIndicator lParam:0xCC6600]; // #0066CC (BGR)
     [sci message:SCI_INDICSETALPHA        wParam:kClickableLinkIndicator lParam:60];
     [sci message:SCI_INDICSETOUTLINEALPHA wParam:kClickableLinkIndicator lParam:120];
