@@ -5309,6 +5309,7 @@ static NSMutableArray<NSDictionary *> *closedFileStack(void) {
         for (TabManager *mgr in [mwc sessionTabManagers]) {
             for (EditorView *ed in mgr.allEditors) {
                 if (match ? ed != match : ![ed.filePath isEqualToString:path]) continue;
+                [mwc _revealPane:mgr];   // it may sit in a collapsed split pane
                 [mwc bringWindowForward];
                 [mgr selectTabAtIndex:(NSInteger)[mgr.allEditors indexOfObject:ed]];
                 return YES;
