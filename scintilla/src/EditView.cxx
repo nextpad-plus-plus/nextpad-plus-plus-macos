@@ -2350,8 +2350,11 @@ void EditView::DrawForeground(Surface *surface, const EditModel &model, const Vi
 							int segmentsMerged = 0;
 							mergedText.assign(text);
 							while (true) {
-								const TextSegment *tab = peekSegment(0);
+								// Read ahead to index 1 first: peekSegment can grow pendingSegments,
+								// which would leave an earlier pointer into it dangling. With index 1
+								// loaded, fetching index 0 never grows the vector.
 								const TextSegment *next = peekSegment(1);
+								const TextSegment *tab = peekSegment(0);
 								if (!tab || !next)
 									break;
 								if (!tab->representation || (tab->length != 1) || (ll->chars[tab->start] != '\t') ||
