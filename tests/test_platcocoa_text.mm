@@ -189,6 +189,7 @@ int main() {
 			"!\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~",
 			std::string(300, 'x'),
 			std::string(1500, '7'),
+			std::string(299, 'y') + "\xc3\xa9",	// Long run that falls back to CTLine at its end.
 			"caf\xc3\xa9 na\xc3\xafve",
 			"tab\there",
 			"ctrl\x01x\x7f",

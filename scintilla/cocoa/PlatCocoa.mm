@@ -889,6 +889,11 @@ bool DrawASCII(CGContextRef gc, const QuartzTextStyle *style, std::string_view t
 	CGGlyph *glyphs = glyphsStack;
 	CGPoint *positions = positionsStack;
 	if (text.length() > stackLength) {
+		// Check a long run before allocating, so a run that falls back to the
+		// CTLine path costs no allocation here.
+		if (!std::all_of(text.begin(), text.end(), [](unsigned char ch) { return IsPrintableASCII(ch); })) {
+			return false;
+		}
 		glyphsHeap.resize(text.length());
 		positionsHeap.resize(text.length());
 		glyphs = glyphsHeap.data();
