@@ -18,6 +18,7 @@
 #include <cstring>
 #include <cstdio>
 #include <cmath>
+#include <cctype>	// LOCAL CHANGE: ASCII fast path font qualification.
 
 #include <stdexcept>
 #include <string_view>
@@ -27,6 +28,9 @@
 #include <functional>
 #include <memory>
 #include <numeric>
+#include <mutex>	// LOCAL CHANGE: ASCII fast path font table cache.
+#include <set>	// LOCAL CHANGE: ASCII fast path font qualification.
+#include <algorithm>	// LOCAL CHANGE: ASCII fast path font qualification.
 
 #import <Foundation/NSGeometry.h>
 
@@ -98,6 +102,860 @@ inline CGRect CGRectFromPRectangleInset(PRectangle rc, XYPOSITION strokeWidth) {
 	return CGRectInset(rect, halfStroke, halfStroke);
 }
 
+//----------------- Text colour ------------------------------------------------------------------
+
+// LOCAL CHANGE: cached text colours.
+namespace {
+
+// Text colours as generic RGB CGColors, the colour space CGColorCreateGenericRGB
+// has always given text here, so colours look the same. Kept in a small
+// direct-mapped cache per thread instead of creating and releasing one CGColor
+// for every text run drawn; a paint uses only a few distinct text colours.
+class GenericColourCache {
+	struct Entry {
+		int key = 0;
+		CGColorRef colour = nullptr;
+	};
+	static constexpr size_t size = 64;
+	Entry entries[size];
+public:
+	GenericColourCache() = default;
+	GenericColourCache(const GenericColourCache &) = delete;
+	GenericColourCache &operator=(const GenericColourCache &) = delete;
+	~GenericColourCache() {
+		for (Entry &entry : entries) {
+			if (entry.colour) {
+				CGColorRelease(entry.colour);
+			}
+		}
+	}
+	CGColorRef Get(ColourRGBA colour) {
+		const int key = colour.AsInteger();
+		// Multiplicative hash; the top 6 bits index the 64 entries.
+		Entry &entry = entries[(static_cast<uint32_t>(key) * 2654435761u) >> 26];
+		if (entry.colour && entry.key == key) {
+			return entry.colour;
+		}
+		CGColorRef created = CGColorCreateGenericRGB(colour.GetRedComponent(),
+							     colour.GetGreenComponent(),
+							     colour.GetBlueComponent(),
+							     colour.GetAlphaComponent());
+		if (entry.colour) {
+			CGColorRelease(entry.colour);
+		}
+		entry.key = key;
+		entry.colour = created;
+		return created;
+	}
+};
+
+// The returned colour belongs to the cache: retain it to keep it past the next call.
+CGColorRef GenericColour(ColourRGBA colour) {
+	thread_local GenericColourCache cache;
+	return cache.Get(colour);
+}
+
+}
+
+//----------------- ASCII fast path ----------------------------------------------------------------
+
+// LOCAL CHANGE: draw and measure runs of printable ASCII without CoreText line layout.
+// Each text run used to cost a CFString, a CFAttributedString and a CTLine, for
+// drawing and again for measuring. When CoreText lays out printable ASCII in a
+// font as one glyph per character at the glyph's nominal advance, the glyphs and
+// positions follow from a per-font table, so runs made only of such characters
+// are drawn with CTFontDrawGlyphs and measured by summing advances. Whether a font
+// qualifies is decided once, by BuildASCIIMetrics, from the font's layout tables
+// (no default substitution or positioning can apply to printable ASCII) and then
+// checked against CoreText's own layout; fonts that do not qualify, and any run
+// with another byte, keep the CTLine path.
+
+namespace {
+
+constexpr bool IsPrintableASCII(unsigned char ch) noexcept {
+	return ch >= QuartzASCIIMetrics::first && ch <= QuartzASCIIMetrics::last;
+}
+
+// Lays out chars with CoreText and checks that the result is one run in the
+// requested font holding one glyph per character, in order, with the table's
+// glyph and advance and the running sum of advances as its position. Also checks
+// the line width and, when checkOffsets is set, the caret offsets that the
+// single-byte and DBCS paths of SurfaceImpl::MeasureWidths read.
+bool LayoutMatchesTable(CTFontRef font, CFDictionaryRef attributes, const std::vector<UniChar> &chars,
+			const QuartzASCIIMetrics &metrics, bool checkOffsets) {
+	CFStringRef str = CFStringCreateWithCharacters(kCFAllocatorDefault, chars.data(), chars.size());
+	if (!str) {
+		return false;
+	}
+	CFAttributedStringRef as = CFAttributedStringCreate(kCFAllocatorDefault, str, attributes);
+	CFRelease(str);
+	if (!as) {
+		return false;
+	}
+	CTLineRef line = CTLineCreateWithAttributedString(as);
+	CFRelease(as);
+	if (!line) {
+		return false;
+	}
+	bool matches = false;
+	CFArrayRef runs = CTLineGetGlyphRuns(line);
+	if (CFArrayGetCount(runs) == 1) {
+		CTRunRef run = static_cast<CTRunRef>(CFArrayGetValueAtIndex(runs, 0));
+		const CFIndex glyphCount = CTRunGetGlyphCount(run);
+		const CTRunStatus unexpectedStatus = kCTRunStatusRightToLeft | kCTRunStatusNonMonotonic | kCTRunStatusHasNonIdentityMatrix;
+		CTFontRef runFont = static_cast<CTFontRef>(CFDictionaryGetValue(CTRunGetAttributes(run), kCTFontAttributeName));
+		if (glyphCount == static_cast<CFIndex>(chars.size()) && !(CTRunGetStatus(run) & unexpectedStatus) &&
+			runFont && CFEqual(runFont, font)) {
+			const CFRange rangeAll = CFRangeMake(0, glyphCount);
+			std::vector<CGGlyph> glyphs(glyphCount);
+			CTRunGetGlyphs(run, rangeAll, glyphs.data());
+			std::vector<CGSize> advances(glyphCount);
+			CTRunGetAdvances(run, rangeAll, advances.data());
+			std::vector<CFIndex> indices(glyphCount);
+			CTRunGetStringIndices(run, rangeAll, indices.data());
+			std::vector<CGPoint> positions(glyphCount);
+			CTRunGetPositions(run, rangeAll, positions.data());
+			matches = true;
+			CGFloat xPosition = 0.0;
+			for (CFIndex i = 0; matches && i < glyphCount; i++) {
+				const size_t index = chars[i] - QuartzASCIIMetrics::first;
+				matches = indices[i] == i && glyphs[i] == metrics.glyphs[index] &&
+					advances[i].width == metrics.advances[index] &&
+					positions[i].x == xPosition && positions[i].y == 0.0;
+				xPosition += metrics.advances[index];
+				if (matches && checkOffsets) {
+					matches = CTLineGetOffsetForStringIndex(line, i + 1, nullptr) == xPosition;
+				}
+			}
+			if (matches) {
+				matches = CTLineGetTypographicBounds(line, nullptr, nullptr, nullptr) == xPosition;
+			}
+		}
+	}
+	CFRelease(line);
+	return matches;
+}
+
+// Big-endian reads from a font table with bounds checks. A read outside the
+// table marks the reader failed and returns 0; callers treat a failed reader as
+// "may substitute", so a malformed or truncated table keeps the CTLine path.
+class FontTableReader {
+	CFDataRef table = nullptr;
+	const UInt8 *bytes = nullptr;
+	size_t length = 0;
+	bool failed = false;
+public:
+	FontTableReader(CTFontRef font, CTFontTableTag tag) {
+		table = CTFontCopyTable(font, tag, kCTFontTableOptionNoOptions);
+		if (table) {
+			bytes = CFDataGetBytePtr(table);
+			length = CFDataGetLength(table);
+		}
+	}
+	FontTableReader(const FontTableReader &) = delete;
+	FontTableReader &operator=(const FontTableReader &) = delete;
+	~FontTableReader() {
+		if (table) {
+			CFRelease(table);
+		}
+	}
+	bool Present() const noexcept {
+		return table != nullptr;
+	}
+	bool Failed() const noexcept {
+		return failed;
+	}
+	void Fail() noexcept {
+		failed = true;
+	}
+	bool Has(size_t offset, size_t size) noexcept {
+		if (offset > length || size > length - offset) {
+			failed = true;
+			return false;
+		}
+		return true;
+	}
+	uint16_t U16(size_t offset) noexcept {
+		if (!Has(offset, 2)) {
+			return 0;
+		}
+		return static_cast<uint16_t>((bytes[offset] << 8) | bytes[offset + 1]);
+	}
+	uint32_t U32(size_t offset) noexcept {
+		if (!Has(offset, 4)) {
+			return 0;
+		}
+		return (static_cast<uint32_t>(bytes[offset]) << 24) | (static_cast<uint32_t>(bytes[offset + 1]) << 16) |
+			(static_cast<uint32_t>(bytes[offset + 2]) << 8) | bytes[offset + 3];
+	}
+};
+
+// The glyphs of printable ASCII in a font, as a sorted set.
+class GlyphSet {
+	std::vector<CGGlyph> glyphs;
+public:
+	GlyphSet(const CGGlyph *first, size_t count) : glyphs(first, first + count) {
+		std::sort(glyphs.begin(), glyphs.end());
+		glyphs.erase(std::unique(glyphs.begin(), glyphs.end()), glyphs.end());
+	}
+	bool Contains(uint32_t glyph) const noexcept {
+		return std::binary_search(glyphs.begin(), glyphs.end(), glyph);
+	}
+	bool AnyInRange(uint32_t start, uint32_t end) const noexcept {
+		const auto it = std::lower_bound(glyphs.begin(), glyphs.end(), start);
+		return it != glyphs.end() && *it <= end;
+	}
+	const std::vector<CGGlyph> &All() const noexcept {
+		return glyphs;
+	}
+};
+
+// OpenType: true when the Coverage table at offset lists any glyph of glyphs.
+bool CoverageHasAny(FontTableReader &table, size_t offset, const GlyphSet &glyphs) {
+	const uint16_t format = table.U16(offset);
+	const uint16_t count = table.U16(offset + 2);
+	if (format == 1) {
+		for (size_t i = 0; i < count && !table.Failed(); i++) {
+			if (glyphs.Contains(table.U16(offset + 4 + 2 * i))) {
+				return true;
+			}
+		}
+	} else if (format == 2) {
+		for (size_t i = 0; i < count && !table.Failed(); i++) {
+			if (glyphs.AnyInRange(table.U16(offset + 4 + 6 * i), table.U16(offset + 6 + 6 * i))) {
+				return true;
+			}
+		}
+	} else {
+		table.Fail();
+	}
+	return false;
+}
+
+// OpenType: true when a GSUB or GPOS lookup subtable can apply at a glyph of
+// glyphs. Every subtable type tests the glyph it applies at against a coverage
+// table (for contextual subtables, the first input glyph), so a subtable whose
+// coverage lists no glyph of glyphs never applies to a run made only of them.
+bool LookupSubtableCovers(FontTableReader &table, bool gsub, uint16_t type, size_t offset, const GlyphSet &glyphs,
+			  int depth = 0) {
+	const uint16_t format = table.U16(offset);
+	const uint16_t extensionType = gsub ? 7 : 9;
+	const uint16_t contextType = gsub ? 5 : 7;
+	const uint16_t chainedType = gsub ? 6 : 8;
+	if (type == extensionType) {
+		if (format != 1 || depth > 0) {
+			table.Fail();
+			return false;
+		}
+		return LookupSubtableCovers(table, gsub, table.U16(offset + 2), offset + table.U32(offset + 4), glyphs, 1);
+	}
+	if (type == contextType && format == 3) {
+		// glyphCount, seqLookupCount, coverage offsets for each input glyph.
+		return table.U16(offset + 2) > 0 && CoverageHasAny(table, offset + table.U16(offset + 6), glyphs);
+	}
+	if (type == chainedType && format == 3) {
+		// Backtrack coverages, then the input coverages: the first input glyph is the current one.
+		const size_t backtrackCount = table.U16(offset + 2);
+		const size_t inputCountOffset = offset + 4 + 2 * backtrackCount;
+		return table.U16(inputCountOffset) > 0 &&
+			CoverageHasAny(table, offset + table.U16(inputCountOffset + 2), glyphs);
+	}
+	if (type < 1 || type > 8 || format < 1 || format > 3) {
+		table.Fail();
+		return false;
+	}
+	// Every other subtable starts with its format and the offset of the coverage
+	// of the glyph it applies at (for mark attachment, the mark).
+	return CoverageHasAny(table, offset + table.U16(offset + 2), glyphs);
+}
+
+// OpenType features that shapers leave off unless the text asks for them; any
+// other feature in the font is assumed to apply by default.
+bool IsOptionalOpenTypeFeature(uint32_t tag) noexcept {
+	const char name[5] = {static_cast<char>(tag >> 24), static_cast<char>(tag >> 16), static_cast<char>(tag >> 8),
+			      static_cast<char>(tag), 0};
+	if ((name[0] == 's' && name[1] == 's') || (name[0] == 'c' && name[1] == 'v')) {
+		return std::isdigit(static_cast<unsigned char>(name[2])) && std::isdigit(static_cast<unsigned char>(name[3]));
+	}
+	static constexpr const char *optional[] = {
+		"aalt", "afrc", "c2pc", "c2sc", "case", "cpct", "cpsp", "cswh", "dlig", "dnom", "expt", "falt",
+		"frac", "fwid", "halt", "hist", "hkna", "hlig", "hngl", "hojo", "hwid", "ital", "jalt", "jp04",
+		"jp78", "jp83", "jp90", "lnum", "mgrk", "nalt", "nlck", "numr", "onum", "ordn", "ornm", "palt",
+		"pcap", "pkna", "pnum", "pwid", "qwid", "ruby", "salt", "sinf", "smcp", "smpl", "ssty", "subs",
+		"sups", "swsh", "titl", "tnum", "trad", "twid", "unic", "zero",
+		// Vertical layout only.
+		"valt", "vert", "vhal", "vkna", "vkrn", "vpal", "vrt2", "vrtr",
+	};
+	for (const char *feature : optional) {
+		if (std::strcmp(name, feature) == 0) {
+			return true;
+		}
+	}
+	return false;
+}
+
+// The OpenType feature tags and AAT feature type and selector pairs that
+// CoreText reports as on by default for font.
+struct DefaultFeatures {
+	std::set<uint32_t> openTypeTags;
+	std::set<std::pair<int, int>> aatSelectors;
+};
+
+DefaultFeatures CopyDefaultFeatures(CTFontRef font) {
+	DefaultFeatures defaults;
+	CFArrayRef features = CTFontCopyFeatures(font);
+	if (!features) {
+		return defaults;
+	}
+	for (CFIndex f = 0; f < CFArrayGetCount(features); f++) {
+		CFDictionaryRef feature = static_cast<CFDictionaryRef>(CFArrayGetValueAtIndex(features, f));
+		CFNumberRef typeNumber = static_cast<CFNumberRef>(CFDictionaryGetValue(feature, kCTFontFeatureTypeIdentifierKey));
+		CFArrayRef selectors = static_cast<CFArrayRef>(CFDictionaryGetValue(feature, kCTFontFeatureTypeSelectorsKey));
+		int type = -1;
+		if (!typeNumber || !selectors || !CFNumberGetValue(typeNumber, kCFNumberIntType, &type)) {
+			continue;
+		}
+		for (CFIndex s = 0; s < CFArrayGetCount(selectors); s++) {
+			CFDictionaryRef selector = static_cast<CFDictionaryRef>(CFArrayGetValueAtIndex(selectors, s));
+			CFBooleanRef isDefault = static_cast<CFBooleanRef>(CFDictionaryGetValue(selector, kCTFontFeatureSelectorDefaultKey));
+			if (!isDefault || !CFBooleanGetValue(isDefault)) {
+				continue;
+			}
+			CFNumberRef selectorNumber = static_cast<CFNumberRef>(CFDictionaryGetValue(selector, kCTFontFeatureSelectorIdentifierKey));
+			int selectorId = -1;
+			if (selectorNumber && CFNumberGetValue(selectorNumber, kCFNumberIntType, &selectorId)) {
+				defaults.aatSelectors.insert({type, selectorId});
+			}
+			CFStringRef tag = static_cast<CFStringRef>(CFDictionaryGetValue(selector, kCTFontOpenTypeFeatureTag));
+			CFNumberRef value = static_cast<CFNumberRef>(CFDictionaryGetValue(selector, kCTFontOpenTypeFeatureValue));
+			int tagValue = 1;
+			if (value) {
+				CFNumberGetValue(value, kCFNumberIntType, &tagValue);
+			}
+			UniChar tagChars[4] {};
+			if (tag && CFGetTypeID(tag) == CFStringGetTypeID() && CFStringGetLength(tag) == 4 && tagValue != 0) {
+				CFStringGetCharacters(tag, CFRangeMake(0, 4), tagChars);
+				defaults.openTypeTags.insert((static_cast<uint32_t>(tagChars[0] & 0xFF) << 24) |
+							     ((tagChars[1] & 0xFF) << 16) | ((tagChars[2] & 0xFF) << 8) | (tagChars[3] & 0xFF));
+			}
+		}
+	}
+	CFRelease(features);
+	return defaults;
+}
+
+// OpenType: true when a GSUB or GPOS feature that applies by default has a
+// lookup that can apply at a glyph of glyphs. Features of every script and
+// language system count, and so do the alternate features of feature variations.
+bool OpenTypeLayoutTouches(CTFontRef font, CTFontTableTag tag, const GlyphSet &glyphs, const DefaultFeatures &defaults) {
+	FontTableReader table(font, tag);
+	if (!table.Present()) {
+		return false;
+	}
+	const bool gsub = tag == kCTFontTableGSUB;
+	const uint16_t majorVersion = table.U16(0);
+	const uint16_t minorVersion = table.U16(2);
+	const size_t featureList = table.U16(6);
+	const size_t lookupList = table.U16(8);
+	if (majorVersion != 1 || featureList == 0 || lookupList == 0) {
+		return majorVersion != 1;
+	}
+	const size_t lookupCount = table.U16(lookupList);
+	std::vector<bool> applied(lookupCount);
+	auto addFeature = [&](uint32_t featureTag, size_t feature) {
+		if (IsOptionalOpenTypeFeature(featureTag) && !defaults.openTypeTags.count(featureTag)) {
+			return;
+		}
+		const size_t indexCount = table.U16(feature + 2);
+		for (size_t i = 0; i < indexCount && !table.Failed(); i++) {
+			const uint16_t index = table.U16(feature + 4 + 2 * i);
+			if (index < lookupCount) {
+				applied[index] = true;
+			} else {
+				table.Fail();
+			}
+		}
+	};
+	const size_t featureCount = table.U16(featureList);
+	for (size_t f = 0; f < featureCount && !table.Failed(); f++) {
+		const size_t record = featureList + 2 + 6 * f;
+		addFeature(table.U32(record), featureList + table.U16(record + 4));
+	}
+	if (minorVersion >= 1) {
+		const size_t variations = table.U32(10);
+		if (variations) {
+			const size_t recordCount = table.U32(variations + 4);
+			for (size_t r = 0; r < recordCount && !table.Failed(); r++) {
+				const size_t substitutions = table.U32(variations + 8 + 8 * r + 4);
+				if (!substitutions) {
+					continue;
+				}
+				const size_t base = variations + substitutions;
+				const size_t count = table.U16(base + 4);
+				for (size_t s = 0; s < count && !table.Failed(); s++) {
+					const uint16_t featureIndex = table.U16(base + 6 + 6 * s);
+					if (featureIndex >= featureCount) {
+						table.Fail();
+						break;
+					}
+					addFeature(table.U32(featureList + 2 + 6 * featureIndex), base + table.U32(base + 8 + 6 * s));
+				}
+			}
+		}
+	}
+	for (size_t l = 0; l < lookupCount && !table.Failed(); l++) {
+		if (!applied[l]) {
+			continue;
+		}
+		const size_t lookup = lookupList + table.U16(lookupList + 2 + 2 * l);
+		const uint16_t type = table.U16(lookup);
+		const size_t subtableCount = table.U16(lookup + 4);
+		for (size_t s = 0; s < subtableCount && !table.Failed(); s++) {
+			if (LookupSubtableCovers(table, gsub, type, lookup + table.U16(lookup + 6 + 2 * s), glyphs)) {
+				return true;
+			}
+		}
+	}
+	return table.Failed();
+}
+
+// OpenType: true when GDEF classes a glyph of glyphs as a mark, which shapers
+// may treat differently from a base glyph (zeroed advance, skipped by lookups).
+bool GlyphDefinitionHasMark(CTFontRef font, const GlyphSet &glyphs) {
+	FontTableReader table(font, 'GDEF');
+	if (!table.Present()) {
+		return false;
+	}
+	const size_t classDef = table.U16(4);
+	if (!classDef) {
+		return table.Failed();
+	}
+	const uint16_t format = table.U16(classDef);
+	constexpr uint16_t markClass = 3;
+	if (format == 1) {
+		const uint32_t startGlyph = table.U16(classDef + 2);
+		const size_t count = table.U16(classDef + 4);
+		for (const CGGlyph glyph : glyphs.All()) {
+			if (glyph >= startGlyph && glyph - startGlyph < count &&
+				table.U16(classDef + 6 + 2 * (glyph - startGlyph)) == markClass) {
+				return true;
+			}
+		}
+	} else if (format == 2) {
+		const size_t count = table.U16(classDef + 2);
+		for (size_t i = 0; i < count && !table.Failed(); i++) {
+			const size_t range = classDef + 4 + 6 * i;
+			if (table.U16(range + 4) == markClass && glyphs.AnyInRange(table.U16(range), table.U16(range + 2))) {
+				return true;
+			}
+		}
+	} else {
+		table.Fail();
+	}
+	return table.Failed();
+}
+
+// AAT: looks up glyph in the lookup table at offset (16-bit values). Returns
+// nullopt when the glyph is not in the table.
+std::optional<uint16_t> AATLookup(FontTableReader &table, size_t offset, uint32_t glyph, size_t glyphCount) {
+	const uint16_t format = table.U16(offset);
+	switch (format) {
+	case 0:
+		if (glyph < glyphCount) {
+			return table.U16(offset + 2 + 2 * glyph);
+		}
+		return std::nullopt;
+	case 2:
+	case 4:
+	case 6: {
+		// Binary search header: unitSize, nUnits, then the units.
+		const size_t unitSize = table.U16(offset + 2);
+		const size_t units = table.U16(offset + 4);
+		const size_t minimum = (format == 6) ? 4 : 6;
+		if (unitSize < minimum) {
+			table.Fail();
+			return std::nullopt;
+		}
+		for (size_t u = 0; u < units && !table.Failed(); u++) {
+			const size_t unit = offset + 12 + unitSize * u;
+			if (format == 6) {
+				if (table.U16(unit) == glyph) {
+					return table.U16(unit + 2);
+				}
+				continue;
+			}
+			const uint16_t last = table.U16(unit);
+			const uint16_t first = table.U16(unit + 2);
+			if (glyph >= first && glyph <= last) {
+				if (format == 2) {
+					return table.U16(unit + 4);
+				}
+				return table.U16(offset + table.U16(unit + 4) + 2 * (glyph - first));
+			}
+		}
+		return std::nullopt;
+	}
+	case 8: {
+		const uint32_t first = table.U16(offset + 2);
+		const size_t count = table.U16(offset + 4);
+		if (glyph >= first && glyph - first < count) {
+			return table.U16(offset + 6 + 2 * (glyph - first));
+		}
+		return std::nullopt;
+	}
+	default:
+		table.Fail();
+		return std::nullopt;
+	}
+}
+
+// AAT: true when an extended state table subtable of type (0 rearrangement,
+// 1 contextual, 2 ligature, 5 insertion) can act on a run made only of glyphs.
+// Walks every state reachable from the start states on the classes of those
+// glyphs and on end of text and end of line, and reports any entry that
+// rearranges, substitutes, ligates or inserts.
+bool StateSubtableActs(FontTableReader &table, uint8_t type, size_t body, const GlyphSet &glyphs, size_t glyphCount) {
+	const size_t classCount = table.U32(body);
+	const size_t classTable = body + table.U32(body + 4);
+	const size_t stateArray = body + table.U32(body + 8);
+	const size_t entryTable = body + table.U32(body + 12);
+	size_t entrySize = 0;
+	switch (type) {
+	case 0: entrySize = 4; break;
+	case 1: entrySize = 8; break;
+	case 2: entrySize = 6; break;
+	case 5: entrySize = 8; break;
+	default: table.Fail(); return true;
+	}
+	std::set<uint16_t> classes {0, 3};	// End of text, end of line.
+	for (const CGGlyph glyph : glyphs.All()) {
+		classes.insert(AATLookup(table, classTable, glyph, glyphCount).value_or(1));	// 1: out of bounds.
+	}
+	if (table.Failed() || classCount < 4 || *classes.rbegin() >= classCount) {
+		return true;
+	}
+	constexpr size_t maxStates = 4096;
+	std::vector<bool> visited(maxStates);
+	std::vector<uint16_t> pending {0, 1};	// Start of text, start of line.
+	visited[0] = visited[1] = true;
+	while (!pending.empty() && !table.Failed()) {
+		const size_t state = pending.back();
+		pending.pop_back();
+		for (const uint16_t glyphClass : classes) {
+			const size_t entry = entryTable + entrySize * table.U16(stateArray + 2 * (state * classCount + glyphClass));
+			const uint16_t newState = table.U16(entry);
+			const uint16_t flags = table.U16(entry + 2);
+			bool acts = false;
+			switch (type) {
+			case 0: acts = (flags & 0x000F) != 0; break;	// Rearrangement verb.
+			case 1: acts = table.U16(entry + 4) != 0xFFFF || table.U16(entry + 6) != 0xFFFF; break;	// Mark or current substitution.
+			case 2: acts = (flags & 0x2000) != 0; break;	// Perform ligature action.
+			case 5: acts = (flags & 0x03FF) != 0; break;	// Current or marked insertion count.
+			}
+			if (acts || newState >= maxStates) {
+				return true;
+			}
+			if (!visited[newState]) {
+				visited[newState] = true;
+				pending.push_back(newState);
+			}
+		}
+	}
+	return table.Failed();
+}
+
+// AAT: true when a 'morx' subtable that is on by default can change a run made
+// only of glyphs. A chain's subtables run when their feature flags meet the
+// chain's default flags, together with the flags of any feature CoreText
+// reports as on by default.
+bool MorphTouches(CTFontRef font, const GlyphSet &glyphs, const DefaultFeatures &defaults) {
+	FontTableReader table(font, 'morx');
+	if (!table.Present()) {
+		return false;
+	}
+	const uint16_t version = table.U16(0);
+	if (version != 2 && version != 3) {
+		return true;
+	}
+	const size_t glyphCount = CTFontGetGlyphCount(font);
+	const size_t chainCount = table.U32(4);
+	size_t chain = 8;
+	for (size_t c = 0; c < chainCount && !table.Failed(); c++) {
+		uint32_t flags = table.U32(chain);
+		const size_t chainLength = table.U32(chain + 4);
+		const size_t featureCount = table.U32(chain + 8);
+		const size_t subtableCount = table.U32(chain + 12);
+		for (size_t f = 0; f < featureCount && !table.Failed(); f++) {
+			const size_t feature = chain + 16 + 12 * f;
+			if (defaults.aatSelectors.count({table.U16(feature), table.U16(feature + 2)})) {
+				flags |= table.U32(feature + 4);
+			}
+		}
+		size_t subtable = chain + 16 + 12 * featureCount;
+		for (size_t s = 0; s < subtableCount && !table.Failed(); s++) {
+			const size_t length = table.U32(subtable);
+			const uint32_t coverage = table.U32(subtable + 4);
+			const uint32_t subFeatureFlags = table.U32(subtable + 8);
+			const bool verticalOnly = (coverage & 0x80000000) && !(coverage & 0x20000000);
+			const uint8_t type = coverage & 0xFF;
+			if ((subFeatureFlags & flags) && !verticalOnly && table.Has(subtable, length)) {
+				const size_t body = subtable + 12;
+				if (type == 4) {
+					// Noncontextual: a lookup from glyph to glyph.
+					for (const CGGlyph glyph : glyphs.All()) {
+						const std::optional<uint16_t> substitute = AATLookup(table, body, glyph, glyphCount);
+						if (substitute && *substitute != glyph) {
+							return true;
+						}
+					}
+				} else if (StateSubtableActs(table, type, body, glyphs, glyphCount)) {
+					return true;
+				}
+			}
+			if (length < 12) {
+				table.Fail();
+			}
+			subtable += length;
+		}
+		if (chainLength < 16) {
+			table.Fail();
+		}
+		chain += chainLength;
+	}
+	return table.Failed();
+}
+
+// True when CoreText's default shaping may substitute, reorder, insert or
+// reposition glyphs in a run made only of glyphs (the font's glyphs for
+// printable ASCII), judged from the font's own layout tables: GSUB, GPOS and
+// GDEF for OpenType, 'morx' for AAT. A 'kern' or 'kerx' table (either may be
+// contextual), the obsolete 'mort', font feature settings and unreadable tables
+// all count as "may", so such fonts keep the CTLine path.
+bool DefaultShapingMayTouch(CTFontRef font, const GlyphSet &glyphs) {
+	CFArrayRef settings = CTFontCopyFeatureSettings(font);
+	const bool hasSettings = settings && CFArrayGetCount(settings) > 0;
+	if (settings) {
+		CFRelease(settings);
+	}
+	if (hasSettings) {
+		return true;
+	}
+	CFArrayRef tags = CTFontCopyAvailableTables(font, kCTFontTableOptionNoOptions);
+	if (!tags) {
+		return true;
+	}
+	bool kerning = false;
+	bool mort = false;
+	for (CFIndex i = 0; i < CFArrayGetCount(tags); i++) {
+		const CTFontTableTag tag = static_cast<CTFontTableTag>(reinterpret_cast<uintptr_t>(CFArrayGetValueAtIndex(tags, i)));
+		kerning = kerning || tag == kCTFontTableKern || tag == kCTFontTableKerx;
+		mort = mort || tag == kCTFontTableMort;
+	}
+	CFRelease(tags);
+	if (kerning || mort) {
+		return true;
+	}
+	const DefaultFeatures defaults = CopyDefaultFeatures(font);
+	return GlyphDefinitionHasMark(font, glyphs) ||
+		OpenTypeLayoutTouches(font, kCTFontTableGSUB, glyphs, defaults) ||
+		OpenTypeLayoutTouches(font, kCTFontTableGPOS, glyphs, defaults) ||
+		MorphTouches(font, glyphs, defaults);
+}
+
+// Returns the table for font, or nullptr when CoreText's layout of printable ASCII
+// in this font may not be one nominal glyph per character. The decision rests on
+// the font's layout tables (DefaultShapingMayTouch), since no set of sample strings
+// can show that no longer sequence is substituted. The layout is then also checked
+// against CoreText with every ordered pair of printable ASCII characters and with
+// longer sequences that ligature fonts commonly substitute, which confirms the
+// table's glyphs, advances and caret offsets and that no fallback font is used.
+// Each test line stays short: CoreText skips shaping on lines of many thousands of
+// characters.
+std::unique_ptr<QuartzASCIIMetrics> BuildASCIIMetrics(CTFontRef font) {
+	if (!font) {
+		return nullptr;
+	}
+	auto metrics = std::make_unique<QuartzASCIIMetrics>();
+	UniChar characters[QuartzASCIIMetrics::count];
+	for (size_t i = 0; i < QuartzASCIIMetrics::count; i++) {
+		characters[i] = static_cast<UniChar>(QuartzASCIIMetrics::first + i);
+	}
+	if (!CTFontGetGlyphsForCharacters(font, characters, metrics->glyphs, QuartzASCIIMetrics::count)) {
+		return nullptr;	// Some character is missing from the font and would come from a fallback font.
+	}
+	if (DefaultShapingMayTouch(font, GlyphSet(metrics->glyphs, QuartzASCIIMetrics::count))) {
+		return nullptr;
+	}
+	CGSize advances[QuartzASCIIMetrics::count];
+	CTFontGetAdvancesForGlyphs(font, kCTFontOrientationHorizontal, metrics->glyphs, advances, QuartzASCIIMetrics::count);
+	for (size_t i = 0; i < QuartzASCIIMetrics::count; i++) {
+		metrics->advances[i] = advances[i].width;
+	}
+
+	CFMutableDictionaryRef attributes = CFDictionaryCreateMutable(kCFAllocatorDefault, 1,
+								      &kCFTypeDictionaryKeyCallBacks,
+								      &kCFTypeDictionaryValueCallBacks);
+	CFDictionarySetValue(attributes, kCTFontAttributeName, font);
+	bool matches = true;
+	std::vector<UniChar> chars;
+	// One line per first character: "a a a ! a \" ... a ~" holds (a, x) and (x, a) for every x.
+	for (size_t first = 0; matches && first < QuartzASCIIMetrics::count; first++) {
+		chars.clear();
+		for (size_t second = 0; second < QuartzASCIIMetrics::count; second++) {
+			chars.push_back(characters[first]);
+			chars.push_back(characters[second]);
+		}
+		matches = LayoutMatchesTable(font, attributes, chars, *metrics, first == 0);
+	}
+	if (matches) {
+		const char sequences[] = "ffi ffl fff fj www ... ..= ..< ::: ;;; === !== =/= <=> <== ==> <-- --> <!-- ->> <<- "
+					 "|||> <||| &&& ||| ### #{ #[ #( /** **/ /// //= +++ *** ~~> ~~~ <<< >>> <~> 0x0 1x1 "
+					 "__ ?? ?. ?= !! :: <> </> </ /> ~@ |> <| .= .- -< >- >= <= != == => -> // /* */";
+		chars.assign(sequences, sequences + strlen(sequences));
+		matches = LayoutMatchesTable(font, attributes, chars, *metrics, true);
+	}
+	CFRelease(attributes);
+	if (!matches) {
+		return nullptr;
+	}
+	return metrics;
+}
+
+// Fonts are recreated whenever Scintilla refreshes its styles (twice a frame while
+// scrolling), so tables are cached for the process by font equality. Entries are
+// never removed: one exists per distinct font and size used, and styles hold raw
+// pointers to them.
+const QuartzASCIIMetrics *ASCIIMetricsForFont(CTFontRef font) {
+	if (!font) {
+		return nullptr;
+	}
+	static std::mutex mutexCache;
+	static CFMutableDictionaryRef cache = CFDictionaryCreateMutable(kCFAllocatorDefault, 0,
+									&kCFTypeDictionaryKeyCallBacks, nullptr);
+	static const char notEligible = 0;
+	std::lock_guard<std::mutex> guard(mutexCache);
+	const void *value = nullptr;
+	if (CFDictionaryGetValueIfPresent(cache, font, &value)) {
+		return (value == &notEligible) ? nullptr : static_cast<const QuartzASCIIMetrics *>(value);
+	}
+	const QuartzASCIIMetrics *metrics = BuildASCIIMetrics(font).release();
+	CFDictionarySetValue(cache, font, metrics ? static_cast<const void *>(metrics) : &notEligible);
+	return metrics;
+}
+
+// Encodings that decode every printable ASCII byte to the same character
+// (checked with CFStringCreateWithBytes). Shift-JIS maps '\\' and '~' to
+// other characters and MacSymbol maps letters to Greek, so they are left out.
+bool EncodingKeepsASCII(CFStringEncoding encoding) noexcept {
+	switch (encoding) {
+	case kCFStringEncodingUTF8:
+	case kCFStringEncodingISOLatin1:
+	case kCFStringEncodingMacRoman:
+	case kCFStringEncodingWindowsBalticRim:
+	case kCFStringEncodingBig5:
+	case kCFStringEncodingWindowsLatin2:
+	case kCFStringEncodingGB_18030_2000:
+	case kCFStringEncodingWindowsGreek:
+	case kCFStringEncodingEUC_KR:
+	case kCFStringEncodingKOI8_R:
+	case kCFStringEncodingWindowsCyrillic:
+	case kCFStringEncodingWindowsLatin5:
+	case kCFStringEncodingWindowsKoreanJohab:
+	case kCFStringEncodingWindowsHebrew:
+	case kCFStringEncodingWindowsArabic:
+	case kCFStringEncodingWindowsVietnamese:
+	case kCFStringEncodingISOLatinThai:
+		return true;
+	default:
+		return false;
+	}
+}
+
+// Draws text like QuartzTextLayout::draw would for a CTLine: same text matrix and
+// text position, glyphs at the same positions, and the fill colour left set to the
+// text colour as CTLineDraw leaves it. Returns false, having drawn nothing, when
+// the font has no table or text holds a byte outside printable ASCII.
+bool DrawASCII(CGContextRef gc, const QuartzTextStyle *style, std::string_view text, CGColorRef colour,
+	       CGFloat x, CGFloat ybase) {
+	const QuartzASCIIMetrics *metrics = style->getASCIIMetrics();
+	if (!metrics || text.empty() || !gc) {
+		return false;
+	}
+	constexpr size_t stackLength = 256;
+	CGGlyph glyphsStack[stackLength];
+	CGPoint positionsStack[stackLength];
+	std::vector<CGGlyph> glyphsHeap;
+	std::vector<CGPoint> positionsHeap;
+	CGGlyph *glyphs = glyphsStack;
+	CGPoint *positions = positionsStack;
+	if (text.length() > stackLength) {
+		// Check a long run before allocating, so a run that falls back to the
+		// CTLine path costs no allocation here.
+		if (!std::all_of(text.begin(), text.end(), [](unsigned char ch) { return IsPrintableASCII(ch); })) {
+			return false;
+		}
+		glyphsHeap.resize(text.length());
+		positionsHeap.resize(text.length());
+		glyphs = glyphsHeap.data();
+		positions = positionsHeap.data();
+	}
+	CGFloat xPosition = 0.0;
+	for (size_t i = 0; i < text.length(); i++) {
+		const unsigned char ch = text[i];
+		if (!IsPrintableASCII(ch)) {
+			return false;
+		}
+		const size_t index = ch - QuartzASCIIMetrics::first;
+		glyphs[i] = metrics->glyphs[index];
+		positions[i] = CGPointMake(xPosition, 0.0);
+		xPosition += metrics->advances[index];
+	}
+	CGContextSetFillColorWithColor(gc, colour);
+	CGContextSetTextMatrix(gc, CGAffineTransformMakeScale(1.0, -1.0));
+	CGContextSetTextPosition(gc, x, ybase);
+	CTFontDrawGlyphs(style->getFontRef(), glyphs, positions, text.length(), gc);
+	return true;
+}
+
+// Fills positions as SurfaceImpl::MeasureWidths does from a CTLine: the running
+// sum of advances, one entry per byte. Returns false when the font has no table
+// or text holds a byte outside printable ASCII; positions is then partly written.
+bool MeasureASCII(const QuartzTextStyle *style, std::string_view text, XYPOSITION *positions) noexcept {
+	const QuartzASCIIMetrics *metrics = style->getASCIIMetrics();
+	if (!metrics || text.empty()) {
+		return false;
+	}
+	CGFloat xPosition = 0.0;
+	for (size_t i = 0; i < text.length(); i++) {
+		const unsigned char ch = text[i];
+		if (!IsPrintableASCII(ch)) {
+			return false;
+		}
+		xPosition += metrics->advances[ch - QuartzASCIIMetrics::first];
+		positions[i] = xPosition;
+	}
+	return true;
+}
+
+// Width as SurfaceImpl::WidthText returns it from a CTLine, including the
+// rounding to float of QuartzTextLayout::MeasureStringWidth.
+std::optional<XYPOSITION> WidthASCII(const QuartzTextStyle *style, std::string_view text) noexcept {
+	const QuartzASCIIMetrics *metrics = style->getASCIIMetrics();
+	if (!metrics || text.empty()) {
+		return std::nullopt;
+	}
+	CGFloat width = 0.0;
+	for (const unsigned char ch : text) {
+		if (!IsPrintableASCII(ch)) {
+			return std::nullopt;
+		}
+		width += metrics->advances[ch - QuartzASCIIMetrics::first];
+	}
+	return static_cast<XYPOSITION>(static_cast<float>(width));
+}
+
+}
+
 //----------------- FontQuartz ---------------------------------------------------------------------
 
 class FontQuartz : public Font {
@@ -109,6 +967,7 @@ public:
 		QuartzFont font(fp.faceName, strlen(fp.faceName), fp.size, fp.weight, fp.stretch, fp.italic);
 		CTFontRef fontRef = font.getFontID();
 		style->setFontRef(fontRef, fp.characterSet);
+		style->setASCIIMetrics(ASCIIMetricsForFont(fontRef));	// LOCAL CHANGE: ASCII fast path.
 	}
 	FontQuartz(const QuartzTextStyle *style_) {
 		style = std::make_unique<QuartzTextStyle>(style_);
@@ -1255,14 +2114,13 @@ void SurfaceImpl::DrawTextTransparent(PRectangle rc, const Font *font_, XYPOSITI
 	}
 	CFStringEncoding encoding = EncodingFromCharacterSet(UnicodeMode(), style->getCharacterSet());
 
-	CGColorRef color = CGColorCreateGenericRGB(fore.GetRedComponent(),
-						   fore.GetGreenComponent(),
-						   fore.GetBlueComponent(),
-						   fore.GetAlphaComponent());
+	CGColorRef color = GenericColour(fore);	// LOCAL CHANGE: cached text colour.
+	// LOCAL CHANGE: ASCII fast path (see DrawASCII).
+	if (EncodingKeepsASCII(encoding) && DrawASCII(gc, style, text, color, rc.left, ybase)) {
+		return;
+	}
 
 	style->setCTStyleColour(color);
-
-	CGColorRelease(color);
 
 	QuartzTextLayout layoutDraw(text, encoding, style);
 	layoutDraw.draw(gc, rc.left, ybase);
@@ -1276,6 +2134,10 @@ void SurfaceImpl::MeasureWidths(const Font *font_, std::string_view text, XYPOSI
 		return;
 	}
 	CFStringEncoding encoding = EncodingFromCharacterSet(UnicodeMode(), style->getCharacterSet());
+	// LOCAL CHANGE: ASCII fast path (see MeasureASCII).
+	if (EncodingKeepsASCII(encoding) && MeasureASCII(style, text, positions)) {
+		return;
+	}
 	QuartzTextLayout layoutMeasure(text, encoding, style);
 	const CFStringEncoding encodingUsed = layoutMeasure.getEncoding();
 
@@ -1339,6 +2201,12 @@ XYPOSITION SurfaceImpl::WidthText(const Font *font_, std::string_view text) {
 		return 1;
 	}
 	CFStringEncoding encoding = EncodingFromCharacterSet(UnicodeMode(), style->getCharacterSet());
+	// LOCAL CHANGE: ASCII fast path (see WidthASCII).
+	if (EncodingKeepsASCII(encoding)) {
+		if (const std::optional<XYPOSITION> width = WidthASCII(style, text)) {
+			return *width;
+		}
+	}
 	QuartzTextLayout layoutMeasure(text, encoding, style);
 
 	return static_cast<XYPOSITION>(layoutMeasure.MeasureStringWidth());
@@ -1372,14 +2240,13 @@ void SurfaceImpl::DrawTextTransparentUTF8(PRectangle rc, const Font *font_, XYPO
 	}
 	const CFStringEncoding encoding = kCFStringEncodingUTF8;
 
-	CGColorRef color = CGColorCreateGenericRGB(fore.GetRedComponent(),
-						   fore.GetGreenComponent(),
-						   fore.GetBlueComponent(),
-						   fore.GetAlphaComponent());
+	CGColorRef color = GenericColour(fore);	// LOCAL CHANGE: cached text colour.
+	// LOCAL CHANGE: ASCII fast path (see DrawASCII).
+	if (DrawASCII(gc, style, text, color, rc.left, ybase)) {
+		return;
+	}
 
 	style->setCTStyleColour(color);
-
-	CGColorRelease(color);
 
 	QuartzTextLayout layoutDraw(text, encoding, style);
 	layoutDraw.draw(gc, rc.left, ybase);
@@ -1393,6 +2260,10 @@ void SurfaceImpl::MeasureWidthsUTF8(const Font *font_, std::string_view text, XY
 		return;
 	}
 	constexpr CFStringEncoding encoding = kCFStringEncodingUTF8;
+	// LOCAL CHANGE: ASCII fast path (see MeasureASCII).
+	if (MeasureASCII(style, text, positions)) {
+		return;
+	}
 	QuartzTextLayout layoutMeasure(text, encoding, style);
 	const CFStringEncoding encodingUsed = layoutMeasure.getEncoding();
 
@@ -1436,6 +2307,10 @@ XYPOSITION SurfaceImpl::WidthTextUTF8(const Font *font_, std::string_view text) 
 	const QuartzTextStyle *style = TextStyleFromFont(font_);
 	if (!style) {
 		return 1;
+	}
+	// LOCAL CHANGE: ASCII fast path (see WidthASCII).
+	if (const std::optional<XYPOSITION> width = WidthASCII(style, text)) {
+		return *width;
 	}
 	QuartzTextLayout layoutMeasure(text, kCFStringEncodingUTF8, style);
 	return static_cast<XYPOSITION>(layoutMeasure.MeasureStringWidth());
