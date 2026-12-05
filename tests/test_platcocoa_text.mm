@@ -5,7 +5,8 @@
 // CTLine results: the same positions and widths to the last bit, and the same pixels in
 // bitmap contexts at 1x and 2x, for fonts that qualify and fonts that do not.
 //
-// Draws only into memory: no window, no app launch, no defaults or files.
+// Draws only into memory: no window, no app launch, no defaults. The test font in
+// tests/fonts is registered for this process only.
 
 #include <cstdio>
 #include <cstring>
@@ -144,10 +145,26 @@ bool SamePixels(CGContextRef a, CGContextRef b) {
 		memcmp(CGBitmapContextGetData(a), CGBitmapContextGetData(b), bytes) == 0;
 }
 
+// The test font in tests/fonts, registered for this process only: printable ASCII
+// as boxes at one advance and a default 'liga' ligature for "abc", which no pair
+// of characters shows.
+bool RegisterTestFont() {
+	NSURL *url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:NPP_TEST_FONTS_DIR "/NppLigatureTest.ttf"]];
+	CFErrorRef error = nullptr;
+	if (!CTFontManagerRegisterFontsForURL((__bridge CFURLRef)url, kCTFontManagerScopeProcess, &error)) {
+		if (error) {
+			CFRelease(error);
+		}
+		return false;
+	}
+	return true;
+}
+
 }
 
 int main() {
 	@autoreleasepool {
+		Check(RegisterTestFont(), "register NppLigatureTest.ttf");
 		const TestFont fonts[] = {
 			{"Menlo", 12.0f, FontWeight::Normal, false},
 			{"Menlo", 12.0f, FontWeight::Bold, false},
@@ -158,6 +175,7 @@ int main() {
 			{"Georgia", 13.0f, FontWeight::Normal, false},
 			{"Helvetica", 12.0f, FontWeight::Normal, false},	// fi ligature: keeps the CTLine path
 			{"Times New Roman", 14.0f, FontWeight::Normal, false},
+			{"NppLigatureTest", 12.0f, FontWeight::Normal, false},	// "abc" ligature: keeps the CTLine path
 		};
 		const std::string texts[] = {
 			"0.00123456",
@@ -167,6 +185,7 @@ int main() {
 			"    ",
 			"Hello, World! {}[]()<>=-+*/\\|~`'\"",
 			"AVAVAV To Ta fi ffi ffl www === !== -> => <= :: ...",
+			"abc xabcx abcabc",
 			"!\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~",
 			std::string(300, 'x'),
 			std::string(1500, '7'),

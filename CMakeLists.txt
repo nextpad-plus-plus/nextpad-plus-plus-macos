@@ -541,7 +541,8 @@ set_source_files_properties(${APP_SRCS} PROPERTIES
 #                         the Cocoa layer (scintilla/cocoa/PlatCocoa.mm) against
 #                         CoreText line layout: positions, widths and pixels must be
 #                         identical, for fonts on the ASCII fast path and off it.
-#                         Links AppKit but draws only into memory
+#                         Links AppKit but draws only into memory; registers the
+#                         test font in tests/fonts for its own process only
 #   regex_run_sh,         the standalone harness scripts (regex/test/run.sh and
 #   regex_run_boost_sh    run_boost.sh), which build their own copy with clang++;
 #                         label "standalone" (ctest -LE standalone skips them)
@@ -586,7 +587,8 @@ if(NPP_BUILD_TESTS)
     add_executable(test_platcocoa_text EXCLUDE_FROM_ALL "${NPP_TEST_ROOT}/test_platcocoa_text.mm")
     target_link_libraries(test_platcocoa_text PRIVATE scintilla
         "-framework Cocoa" "-framework QuartzCore" "-framework CoreText" "-framework Carbon")
-    target_compile_definitions(test_platcocoa_text PRIVATE ${SCI_DEFINITIONS})
+    target_compile_definitions(test_platcocoa_text PRIVATE ${SCI_DEFINITIONS}
+        NPP_TEST_FONTS_DIR="${NPP_TEST_ROOT}/fonts")
     target_compile_options(test_platcocoa_text PRIVATE -fobjc-arc)
 
     add_custom_target(npp_tests
