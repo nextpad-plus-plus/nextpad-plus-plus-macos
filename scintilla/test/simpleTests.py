@@ -2566,6 +2566,9 @@ class TestStyleAttributes(unittest.TestCase):
 		self.assertEqual(self.ed.GetFontLocale(), testLocale)
 
 	def testCheckMonospaced(self):
+		# LOCAL CHANGE: the monospace check is on by default (Style.h).
+		self.assertEqual(self.ed.StyleGetCheckMonospaced(self.ed.STYLE_DEFAULT), 1)
+		self.ed.StyleSetCheckMonospaced(self.ed.STYLE_DEFAULT, 0)
 		self.assertEqual(self.ed.StyleGetCheckMonospaced(self.ed.STYLE_DEFAULT), 0)
 		self.ed.StyleSetCheckMonospaced(self.ed.STYLE_DEFAULT, 1)
 		self.assertEqual(self.ed.StyleGetCheckMonospaced(self.ed.STYLE_DEFAULT), 1)
