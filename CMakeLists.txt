@@ -540,7 +540,8 @@ set_source_files_properties(${APP_SRCS} PROPERTIES
 #   platcocoa_text        tests/test_platcocoa_text.mm: text measuring and drawing of
 #                         the Cocoa layer (scintilla/cocoa/PlatCocoa.mm) against
 #                         CoreText line layout: positions, widths and pixels must be
-#                         identical, for fonts on the ASCII fast path and off it.
+#                         identical, for fonts on the ASCII fast path and off it,
+#                         in Unicode mode and in single-byte and DBCS code pages.
 #                         Links AppKit but draws only into memory; registers the
 #                         test font in tests/fonts for its own process only
 #   regex_run_sh,         the standalone harness scripts (regex/test/run.sh and
