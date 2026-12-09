@@ -4131,18 +4131,43 @@ static NSRegularExpression *nppClickableSchemeRegex(NSString *schemes) {
         if (endPos <= startPos) return;
     }
 
-    // Clear the indicator across the visible range first.
-    [sci message:SCI_SETINDICATORCURRENT wParam:kClickableLinkIndicator];
-    [sci message:SCI_INDICATORCLEARRANGE wParam:(uptr_t)startPos lParam:(sptr_t)(endPos - startPos)];
+    // Collect the link byte ranges first and change the indicator only when
+    // they differ from what is already marked. Every indicator change is a
+    // document modification that asks every view of the document to redraw,
+    // and this runs on every update, including the one each paint sends. A
+    // clone in another window then repainted, re-ran this and invalidated the
+    // first window in turn, until AppKit's per-cycle display limit raised an
+    // exception and the app crashed. An unchanged result now changes nothing.
+    NSMutableIndexSet *want = [NSMutableIndexSet indexSet];
+    void (^apply)(void) = ^{
+        NSMutableIndexSet *have = [NSMutableIndexSet indexSet];
+        for (sptr_t pos = startPos; pos < endPos; ) {
+            sptr_t runEnd = [sci message:SCI_INDICATOREND wParam:kClickableLinkIndicator lParam:pos];
+            if (runEnd <= pos) break;
+            if (runEnd > endPos) runEnd = endPos;
+            if ([sci message:SCI_INDICATORVALUEAT wParam:kClickableLinkIndicator lParam:pos])
+                [have addIndexesInRange:NSMakeRange((NSUInteger)pos, (NSUInteger)(runEnd - pos))];
+            pos = runEnd;
+        }
+        if ([have isEqualToIndexSet:want]) return;
+        [sci message:SCI_SETINDICATORCURRENT wParam:kClickableLinkIndicator];
+        [sci message:SCI_INDICATORCLEARRANGE wParam:(uptr_t)startPos lParam:(sptr_t)(endPos - startPos)];
+        [want enumerateRangesUsingBlock:^(NSRange r, BOOL *stop) {
+            [sci message:SCI_INDICATORFILLRANGE wParam:(uptr_t)r.location lParam:(sptr_t)r.length];
+        }];
+    };
 
-    if (![ud boolForKey:kPrefClickableLinkEnable]) return;
-    if (_largeFileMode && ![ud boolForKey:kPrefLargeFileAllowURLClick]) return;
+    if (![ud boolForKey:kPrefClickableLinkEnable] ||
+        (_largeFileMode && ![ud boolForKey:kPrefLargeFileAllowURLClick])) {
+        apply();
+        return;
+    }
 
     // Extract visible text. Line boundaries are valid UTF-8 char boundaries,
     // so the byte range decodes cleanly.
     sptr_t len = endPos - startPos;
     char *buf = (char *)malloc((size_t)len + 1);
-    if (!buf) return;
+    if (!buf) { apply(); return; }
     Sci_TextRangeFull tr;
     tr.chrg.cpMin = (Sci_Position)startPos;
     tr.chrg.cpMax = (Sci_Position)endPos;
@@ -4151,10 +4176,10 @@ static NSRegularExpression *nppClickableSchemeRegex(NSString *schemes) {
     NSString *text = [[NSString alloc] initWithBytes:buf length:(NSUInteger)len
                                             encoding:NSUTF8StringEncoding];
     free(buf);
-    if (!text.length) return;
+    if (!text.length) { apply(); return; }
 
     // Map an NSString (UTF-16) sub-range to absolute document byte offsets and
-    // fill the indicator there.
+    // add it to the wanted link ranges.
     void (^fillRange)(NSRange) = ^(NSRange r) {
         if (r.length == 0) return;
         NSUInteger byteStart = [[text substringToIndex:r.location]
@@ -4162,8 +4187,7 @@ static NSRegularExpression *nppClickableSchemeRegex(NSString *schemes) {
         NSUInteger byteLen = [[text substringWithRange:r]
                               lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
         if (byteLen == 0) return;
-        [sci message:SCI_INDICATORFILLRANGE
-                wParam:(uptr_t)(startPos + byteStart) lParam:(sptr_t)byteLen];
+        [want addIndexesInRange:NSMakeRange((NSUInteger)startPos + byteStart, byteLen)];
     };
 
     NSRange whole = NSMakeRange(0, text.length);
@@ -4198,6 +4222,7 @@ static NSRegularExpression *nppClickableSchemeRegex(NSString *schemes) {
             fillRange(r);
         }];
     }
+    apply();
 }
 
 // Opens the clicked link if the double-click landed on a clickable-link
