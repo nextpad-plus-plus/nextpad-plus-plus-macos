@@ -815,6 +815,10 @@ static NSCursor *cursorFromEnum(Window::Cursor cursor) {
 		case Message::LineEndRectExtend:
 		case Message::PageUpRectExtend:
 		case Message::PageDownRectExtend:
+		// Home and End may scroll the document instead (Mac convention); a
+		// scroll leaves the selection as it is.
+		case Message::ScrollToStart:
+		case Message::ScrollToEnd:
 			return;
 		default:
 			break;
@@ -1986,6 +1990,14 @@ static NSCursor *cursorFromEnum(Window::Cursor cursor) {
 
 - (SCIContentView *) content {
 	return mContent;
+}
+
+//--------------------------------------------------------------------------------------------------
+
+// LOCAL CHANGE: lets the app leave a key to the editor when the user bound a
+// Scintilla command to it.
+- (BOOL) hasCommandForKeyEvent: (NSEvent *) event {
+	return mBackend->CommandForKeyEvent(event) != static_cast<Message>(0);
 }
 
 //--------------------------------------------------------------------------------------------------
