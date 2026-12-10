@@ -22,6 +22,7 @@
 #import "Scintilla.h"
 #import "ScintillaMessages.h"
 #import "NppScintillaIDs.h"
+#import "NppClickableLinks.h"
 #include "SciLexer.h"
 #include <CommonCrypto/CommonDigest.h>
 #include <vector>
@@ -227,6 +228,9 @@ static NSString *languageNameForFileName(NSString *fileName, BOOL *isUDL) {
 
 // Mirrors NPP's per-buffer ID — gives each untitled tab a unique number ("new 1", "new 2" …)
 static NSInteger _untitledCounter = 0;
+// Bumped whenever an editor clears the link indicator over its whole
+// document; invalidates every editor's link scan cache (clones share it).
+static NSUInteger nppLinkFullClearGeneration = 0;
 
 // Map a CFStringBuiltInEncoding to NSStringEncoding (short alias for CFStringConvertEncodingToNSStringEncoding)
 static inline NSStringEncoding nppEnc(CFStringEncoding cf) {
@@ -366,6 +370,22 @@ static int nppDetectEOLMode(const char *bytes, NSUInteger len) {
     BOOL _sortingRectangle;
     sptr_t _sortColumnStart, _sortColumnEnd;
 
+    // Clickable-link scan cache. Document lines [_linkScanFirst,
+    // _linkScanLast] already carry up-to-date link indicators for document
+    // _linkScanDoc (of length _linkScanLength) at text generation
+    // _linkScanGen, with link marking on or off per _linkScanActive and the
+    // custom schemes _linkScanSchemes. _linkScanFirst < 0: nothing cached.
+    sptr_t             _linkScanDoc;
+    sptr_t             _linkScanLength;
+    NSUInteger         _linkScanGen;
+    NSUInteger         _linkScanClearGen;
+    sptr_t             _linkScanFirst;
+    sptr_t             _linkScanLast;
+    BOOL               _linkScanActive;
+    NSString          *_linkScanSchemes;
+    // Bumped on every text insertion or deletion (SCN_MODIFIED).
+    NSUInteger         _textGeneration;
+
     // Hex view
 }
 
@@ -377,6 +397,7 @@ static int nppDetectEOLMode(const char *bytes, NSUInteger len) {
         _untitledIndex = ++_untitledCounter;
         _lastBracePos = INVALID_POSITION;
         _lastMatchPos = INVALID_POSITION;
+        _linkScanFirst = -1;
         _spellTag = [NSSpellChecker uniqueSpellDocumentTag];
         [self setup];
     }
@@ -2743,6 +2764,9 @@ int NppScintillaDefaultKeyCombos(int sciID, int *combos, int maxCombos) {
         ScintillaView *s = _scintillaView;
         [s message:SCI_SETINDICATORCURRENT wParam:kClickableLinkIndicator];
         [s message:SCI_INDICATORCLEARRANGE wParam:0 lParam:[s message:SCI_GETLENGTH]];
+        // The clear reaches every view of this document (a clone shares the
+        // indicators), so every view's scan cache is stale now.
+        nppLinkFullClearGeneration++;
         [self updateClickableLinks];
     }
 
@@ -4050,31 +4074,6 @@ static const int kHistoryMask = (1 << SC_MARKNUM_HISTORY_MODIFIED);
 
 #pragma mark - Clickable Links (issue #133)
 
-// Compiles a regex matching any of the user's custom URI schemes followed by a
-// run of URL characters. Cached on the schemes string (a global pref) so we
-// don't recompile on every scroll. Main-thread only (all callers are UI).
-static NSRegularExpression *nppClickableSchemeRegex(NSString *schemes) {
-    static NSString *cachedSrc = nil;
-    static NSRegularExpression *cachedRegex = nil;
-    if (cachedSrc && [schemes isEqualToString:cachedSrc]) return cachedRegex;
-    cachedSrc = [schemes copy];
-    cachedRegex = nil;
-    NSArray *tokens = [schemes componentsSeparatedByCharactersInSet:
-                       [NSCharacterSet whitespaceAndNewlineCharacterSet]];
-    NSMutableArray *escaped = [NSMutableArray array];
-    for (NSString *t in tokens)
-        if (t.length) [escaped addObject:[NSRegularExpression escapedPatternForString:t]];
-    if (escaped.count) {
-        // Scheme alternation followed by one+ non-space, non-markup chars.
-        NSString *pattern = [NSString stringWithFormat:@"(?:%@)[^\\s<>\"'`]+",
-                             [escaped componentsJoinedByString:@"|"]];
-        cachedRegex = [NSRegularExpression regularExpressionWithPattern:pattern
-                                                               options:NSRegularExpressionCaseInsensitive
-                                                                 error:nil];
-    }
-    return cachedRegex;
-}
-
 // Sets the slot-19 indicator appearance from the current prefs. INDIC_TEXTFORE
 // colors the link text without an underline ("No underline" mode); INDIC_PLAIN
 // draws an underline. Fullbox mode draws a filled box on hover.
@@ -4099,8 +4098,16 @@ static NSRegularExpression *nppClickableSchemeRegex(NSString *schemes) {
     [sci message:SCI_INDICSETOUTLINEALPHA wParam:kClickableLinkIndicator lParam:120];
 }
 
-// Re-mark clickable-link ranges within the currently visible viewport. Cheap:
-// only the on-screen byte range is scanned (mirrors Windows NPP addHotSpot).
+// Re-mark clickable-link ranges within the currently visible viewport (mirrors
+// Windows NPP addHotSpot). Runs on every SCN_UPDATEUI that scrolls or changes
+// content, often from inside Editor::Paint.
+//
+// The indicators live in the document and only depend on its text, so a line
+// scanned once stays correct until the text changes. Lines already scanned
+// are skipped: a scroll step scans only the newly exposed lines, and a
+// horizontal scroll or a repeated update scans nothing. Any text change, a
+// different document, a full indicator clear or a link pref change starts
+// over with the whole visible range, as before.
 - (void)updateClickableLinks {
     ScintillaView *sci = _scintillaView;
     NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
@@ -4118,9 +4125,72 @@ static NSRegularExpression *nppClickableSchemeRegex(NSString *schemes) {
     if (docLast >= lineCount) docLast = lineCount - 1;
     if (docLast < docFirst) return;
 
-    sptr_t startPos = [sci message:SCI_POSITIONFROMLINE   wParam:(uptr_t)docFirst];
-    sptr_t endPos   = [sci message:SCI_GETLINEENDPOSITION wParam:(uptr_t)docLast];
-    if (endPos <= startPos) return;
+    const sptr_t doc    = [sci message:SCI_GETDOCPOINTER];
+    const sptr_t length = [sci message:SCI_GETLENGTH];
+    const BOOL active = [ud boolForKey:kPrefClickableLinkEnable] &&
+                        !(_largeFileMode && ![ud boolForKey:kPrefLargeFileAllowURLClick]);
+    NSString *schemes = [ud stringForKey:kPrefClickableLinkSchemes] ?: @"";
+    const BOOL cacheValid = _linkScanFirst >= 0 &&
+        _linkScanDoc == doc && _linkScanLength == length &&
+        _linkScanGen == _textGeneration &&
+        _linkScanClearGen == nppLinkFullClearGeneration &&
+        _linkScanActive == active &&
+        (!active || [_linkScanSchemes isEqualToString:schemes]);
+
+    sptr_t ranges[2][2];
+    int rangeCount = 0;
+    if (cacheValid && docLast >= _linkScanFirst - 1 && docFirst <= _linkScanLast + 1) {
+        // Overlaps or touches the scanned lines: scan only what lies outside.
+        if (docFirst < _linkScanFirst) {
+            ranges[rangeCount][0] = docFirst;
+            ranges[rangeCount][1] = _linkScanFirst - 1;
+            rangeCount++;
+        }
+        if (docLast > _linkScanLast) {
+            ranges[rangeCount][0] = _linkScanLast + 1;
+            ranges[rangeCount][1] = docLast;
+            rangeCount++;
+        }
+        if (rangeCount == 0) return;
+        _linkScanFirst = MIN(_linkScanFirst, docFirst);
+        _linkScanLast  = MAX(_linkScanLast, docLast);
+    } else {
+        ranges[0][0] = docFirst;
+        ranges[0][1] = docLast;
+        rangeCount = 1;
+        _linkScanFirst = docFirst;
+        _linkScanLast  = docLast;
+    }
+    _linkScanDoc      = doc;
+    _linkScanLength   = length;
+    _linkScanGen      = _textGeneration;
+    _linkScanClearGen = nppLinkFullClearGeneration;
+    _linkScanActive   = active;
+    _linkScanSchemes  = [schemes copy];
+
+    for (int i = 0; i < rangeCount; i++) {
+        // A scan cut short by the byte budget leaves lines unmarked: forget
+        // the cache so the next update scans the whole visible range again.
+        if (![self _markClickableLinksFromLine:ranges[i][0] toLine:ranges[i][1] active:active])
+            _linkScanFirst = -1;
+    }
+}
+
+// Clears and re-marks the link indicator on document lines first..last,
+// including the line end of the last one: a link indicator can reach a line
+// end (a newline typed inside a link takes the link's indicator), and a scan
+// that stopped at the last line's text would leave it there when the next
+// scroll step scans only the lines below. Returns NO when the scan was cut
+// short by the byte budget.
+- (BOOL)_markClickableLinksFromLine:(sptr_t)docFirst toLine:(sptr_t)docLast active:(BOOL)active {
+    ScintillaView *sci = _scintillaView;
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    BOOL complete = YES;
+
+    sptr_t startPos = [sci message:SCI_POSITIONFROMLINE wParam:(uptr_t)docFirst];
+    sptr_t endPos   = [sci message:SCI_POSITIONFROMLINE wParam:(uptr_t)(docLast + 1)];
+    if (endPos < 0) endPos = [sci message:SCI_GETLENGTH];
+    if (endPos <= startPos) return YES;
 
     // Bound the scan on pathologically long lines (minified bundles,
     // single-line JSON/CSV, long log rows): the visible range is bounded by
@@ -4131,17 +4201,18 @@ static NSRegularExpression *nppClickableSchemeRegex(NSString *schemes) {
     // cleanly. Links past the cap on such a line simply aren't marked.
     static const sptr_t kMaxScanBytes = 128 * 1024;
     if (endPos - startPos > kMaxScanBytes) {
+        complete = NO;
         endPos = startPos + kMaxScanBytes;
         while (endPos > startPos &&
                ((unsigned char)[sci message:SCI_GETCHARAT wParam:(uptr_t)endPos] & 0xC0) == 0x80)
             endPos--;
-        if (endPos <= startPos) return;
+        if (endPos <= startPos) return NO;
     }
 
     // Collect the link byte ranges first and change the indicator only when
     // they differ from what is already marked. Every indicator change is a
     // document modification that asks every view of the document to redraw,
-    // and this runs on every update, including the one each paint sends. A
+    // and a scan can run from the update each paint sends. A
     // clone in another window then repainted, re-ran this and invalidated the
     // first window in turn, until AppKit's per-cycle display limit raised an
     // exception and the app crashed. An unchanged result now changes nothing.
@@ -4164,72 +4235,26 @@ static NSRegularExpression *nppClickableSchemeRegex(NSString *schemes) {
         }];
     };
 
-    if (![ud boolForKey:kPrefClickableLinkEnable] ||
-        (_largeFileMode && ![ud boolForKey:kPrefLargeFileAllowURLClick])) {
+    if (!active) {
         apply();
-        return;
+        return complete;
     }
 
-    // Extract visible text. Line boundaries are valid UTF-8 char boundaries,
-    // so the byte range decodes cleanly.
     sptr_t len = endPos - startPos;
     char *buf = (char *)malloc((size_t)len + 1);
-    if (!buf) { apply(); return; }
+    if (!buf) { apply(); return NO; }
     Sci_TextRangeFull tr;
     tr.chrg.cpMin = (Sci_Position)startPos;
     tr.chrg.cpMax = (Sci_Position)endPos;
     tr.lpstrText  = buf;
     [sci message:SCI_GETTEXTRANGEFULL wParam:0 lParam:(sptr_t)&tr];
-    NSString *text = [[NSString alloc] initWithBytes:buf length:(NSUInteger)len
-                                            encoding:NSUTF8StringEncoding];
+    NSString *schemes = [ud stringForKey:kPrefClickableLinkSchemes] ?: @"";
+    NppFindClickableLinks(buf, (size_t)len, schemes, ^(size_t start, size_t length) {
+        [want addIndexesInRange:NSMakeRange((NSUInteger)startPos + start, length)];
+    }, NULL);
     free(buf);
-    if (!text.length) { apply(); return; }
-
-    // Map an NSString (UTF-16) sub-range to absolute document byte offsets and
-    // add it to the wanted link ranges.
-    void (^fillRange)(NSRange) = ^(NSRange r) {
-        if (r.length == 0) return;
-        NSUInteger byteStart = [[text substringToIndex:r.location]
-                                lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
-        NSUInteger byteLen = [[text substringWithRange:r]
-                              lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
-        if (byteLen == 0) return;
-        [want addIndexesInRange:NSMakeRange((NSUInteger)startPos + byteStart, byteLen)];
-    };
-
-    NSRange whole = NSMakeRange(0, text.length);
-
-    // 1) Standard web/mail links (http, https, ftp, mailto, bare www, …).
-    static NSDataDetector *detector = nil;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        detector = [NSDataDetector dataDetectorWithTypes:NSTextCheckingTypeLink error:nil];
-    });
-    [detector enumerateMatchesInString:text options:0 range:whole
-                            usingBlock:^(NSTextCheckingResult *m, NSMatchingFlags flags, BOOL *stop) {
-        if (m.resultType == NSTextCheckingTypeLink && m.URL) fillRange(m.range);
-    }];
-
-    // 2) Custom URI schemes from prefs (svn://, git://, …) the detector misses.
-    NSRegularExpression *schemeRegex =
-        nppClickableSchemeRegex([ud stringForKey:kPrefClickableLinkSchemes] ?: @"");
-    if (schemeRegex) {
-        static NSCharacterSet *trailTrim = nil;
-        static dispatch_once_t trimOnce;
-        dispatch_once(&trimOnce, ^{
-            trailTrim = [NSCharacterSet characterSetWithCharactersInString:@".,;:!?)]}>'\""];
-        });
-        [schemeRegex enumerateMatchesInString:text options:0 range:whole
-                                   usingBlock:^(NSTextCheckingResult *m, NSMatchingFlags flags, BOOL *stop) {
-            NSRange r = m.range;
-            // Trim trailing sentence/markup punctuation that isn't part of the URL.
-            while (r.length > 0 &&
-                   [trailTrim characterIsMember:[text characterAtIndex:r.location + r.length - 1]])
-                r.length--;
-            fillRange(r);
-        }];
-    }
     apply();
+    return complete;
 }
 
 // Opens the clicked link if the double-click landed on a clickable-link
@@ -4902,6 +4927,7 @@ static NSSet<NSString *> *_cLikeLanguages() {
     switch (notification->nmhdr.code) {
         case SCN_MODIFIED:
             if (notification->modificationType & (SC_MOD_INSERTTEXT | SC_MOD_DELETETEXT)) {
+                _textGeneration++;
                 _isModified = YES;
                 // Sync clone sibling's modified state (shared document).
                 if (_cloneSibling) _cloneSibling->_isModified = YES;
