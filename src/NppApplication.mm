@@ -245,7 +245,7 @@ static NSMenuItem *findMenuItem(NSMenu *menu, BOOL (^test)(NSMenuItem *)) {
 /// Control+G opens Go To, as Ctrl+G does in Windows Notepad++. The menu keeps
 /// Option+Command+G, since Command+G is Find Next on the Mac. Control+G is
 /// sent through the Go To menu item, so validation and macro recording apply,
-/// and a menu item the user bound to Control+G keeps it.
+/// and a menu item or editor command the user bound to Control+G keeps it.
 - (BOOL)_handleControlG:(NSEvent *)event {
     const NSEventModifierFlags mods = event.modifierFlags &
         (NSEventModifierFlagCommand | NSEventModifierFlagOption |
@@ -258,6 +258,13 @@ static NSMenuItem *findMenuItem(NSMenu *menu, BOOL (^test)(NSMenuItem *)) {
                 NSEventModifierFlagControl | NSEventModifierFlagShift)) == NSEventModifierFlagControl;
     });
     if (bound) return NO;
+    for (NSView *v = (NSView *)self.keyWindow.firstResponder;
+         [v isKindOfClass:[NSView class]]; v = v.superview) {
+        if ([v isKindOfClass:[ScintillaView class]]) {
+            if ([(ScintillaView *)v hasCommandForKeyEvent:event]) return NO;
+            break;
+        }
+    }
     NSMenuItem *goTo = findMenuItem(self.mainMenu, ^BOOL(NSMenuItem *item) {
         return item.action == @selector(goToLine:);
     });
