@@ -102,6 +102,8 @@ extern NSString *const SCIUpdateUINotification;
 // Scroller handling
 - (void) setMarginWidth: (int) width;
 - (SCIContentView *) content;
+// LOCAL CHANGE: YES when the key map runs a command for this key event.
+- (BOOL) hasCommandForKeyEvent: (NSEvent *) event;
 - (void) updateMarginCursors;
 
 // NSTextView compatibility layer.
