@@ -163,6 +163,8 @@ NSString *const kPrefStyleFontSize      = @"styleFontSize";
     NSOutlineView        *_tahoeOutline;
     NSMutableArray       *_tahoeEditGroups; // [ @{label,kind,items:[ @{key,display,state} ]} ]
     NSMutableArray       *_pageNames;     // sidebar row titles (NSString or @"-" for separator)
+    NSArray<NSString *>  *_allPageNames;  // unfiltered page list; _pageNames is this filtered by search
+    NSSearchField        *_settingsSearch; // filters the sidebar to pages containing the text
     NSMutableDictionary  *_pageViews;     // pageTitle → NSView (lazy cache)
     NSPopUpButton        *_languagePopup; // General page — language selector
     NSArray<NSString *>  *_indentLangNames;    // Indentation page — "[Default]" + language display names
@@ -461,7 +463,8 @@ NSString *const kPrefStyleFontSize      = @"styleFontSize";
     }
     // Invalidate cached page views so they rebuild with new translations
     [_pageViews removeAllObjects];
-    [_sidebarTable reloadData];
+    _allPageNames = [_pageNames copy];
+    [self _filterPagesSelectingFirst:NO];
 
     // Re-show current page
     NSInteger row = _sidebarTable.selectedRow;
@@ -518,7 +521,15 @@ NSString *const kPrefStyleFontSize      = @"styleFontSize";
         if (dm != NSNotFound) [_pageNames insertObject:tahoe atIndex:dm + 1];
         else [_pageNames addObject:tahoe];
     }
+    _allPageNames = [_pageNames copy];
     _pageViews = [NSMutableDictionary dictionary];
+
+    // ── Search field (filters the sidebar) ───────────────────────────────────
+    _settingsSearch = [[NSSearchField alloc] init];
+    _settingsSearch.translatesAutoresizingMaskIntoConstraints = NO;
+    _settingsSearch.placeholderString = [[NppLocalizer shared] translate:@"Search"];
+    _settingsSearch.target = self;
+    _settingsSearch.action = @selector(_settingsSearchChanged:);
 
     // ── Sidebar (source list table view) ─────────────────────────────────────
     NSScrollView *sidebarScroll = [[NSScrollView alloc] init];
@@ -568,14 +579,20 @@ NSString *const kPrefStyleFontSize      = @"styleFontSize";
     sep.boxType = NSBoxSeparator;
     sep.translatesAutoresizingMaskIntoConstraints = NO;
 
+    [root addSubview:_settingsSearch];
     [root addSubview:sidebarScroll];
     [root addSubview:sep];
     [root addSubview:_contentScroll];
     [root addSubview:closeBtn];
 
     [NSLayoutConstraint activateConstraints:@[
+        // Search field
+        [_settingsSearch.topAnchor     constraintEqualToAnchor:root.topAnchor constant:12],
+        [_settingsSearch.leadingAnchor constraintEqualToAnchor:root.leadingAnchor constant:12],
+        [_settingsSearch.widthAnchor   constraintEqualToConstant:170],
+
         // Sidebar
-        [sidebarScroll.topAnchor      constraintEqualToAnchor:root.topAnchor constant:12],
+        [sidebarScroll.topAnchor      constraintEqualToAnchor:_settingsSearch.bottomAnchor constant:8],
         [sidebarScroll.leadingAnchor  constraintEqualToAnchor:root.leadingAnchor constant:12],
         [sidebarScroll.widthAnchor    constraintEqualToConstant:170],
         [sidebarScroll.bottomAnchor   constraintEqualToAnchor:closeBtn.topAnchor constant:-12],
@@ -743,6 +760,80 @@ NSString *const kPrefStyleFontSize      = @"styleFontSize";
 
     // Scroll to top (in non-flipped view, top = highest Y)
     [_contentArea scrollPoint:NSMakePoint(0, pageHeight)];
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// Settings Search
+// ═══════════════════════════════════════════════════════════════════════════════
+
+// Visible texts of one control: labels, button titles, popup item titles.
+// Editable text fields are skipped: their value is user data, not a setting name.
+static NSArray<NSString *> *_searchableTexts(NSView *v) {
+    if ([v isKindOfClass:[NSPopUpButton class]]) return ((NSPopUpButton *)v).itemTitles;
+    if ([v isKindOfClass:[NSButton class]])      return @[((NSButton *)v).title];
+    if ([v isKindOfClass:[NSTextField class]] && !((NSTextField *)v).editable)
+        return @[((NSTextField *)v).stringValue];
+    return @[];
+}
+
+static BOOL _textMatches(NSString *text, NSString *query) {
+    return [text rangeOfString:query
+                       options:NSCaseInsensitiveSearch | NSDiacriticInsensitiveSearch].location != NSNotFound;
+}
+
+// First control (depth-first, in subview order) whose text contains the query.
+static NSView *_firstMatchingView(NSView *root, NSString *query) {
+    for (NSView *sub in root.subviews) {
+        for (NSString *t in _searchableTexts(sub))
+            if (_textMatches(t, query)) return sub;
+        NSView *deep = _firstMatchingView(sub, query);
+        if (deep) return deep;
+    }
+    return nil;
+}
+
+- (void)_settingsSearchChanged:(NSSearchField *)sender {
+    [self _filterPagesSelectingFirst:YES];
+}
+
+// Narrows the sidebar to pages whose name or controls contain the search text.
+// selectFirst: jump to the first match and scroll its control into view (typing);
+// otherwise keep the current page when it is still listed (retranslation).
+- (void)_filterPagesSelectingFirst:(BOOL)selectFirst {
+    NSString *query = [_settingsSearch.stringValue
+                       stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+    NSInteger oldRow = _sidebarTable.selectedRow;
+    NSString *current = (oldRow >= 0 && oldRow < (NSInteger)_pageNames.count) ? _pageNames[oldRow] : nil;
+
+    NSMutableArray *matches = [NSMutableArray array];
+    NSMutableDictionary<NSString *, NSView *> *hits = [NSMutableDictionary dictionary];
+    for (NSString *name in _allPageNames) {
+        if (query.length == 0) { [matches addObject:name]; continue; }
+        if ([name isEqualToString:@"-"]) continue;
+        NSView *page = _pageViews[name];
+        if (!page) {
+            page = [self _buildPageForName:name];
+            if (page) _pageViews[name] = page;
+        }
+        NSView *hit = _textMatches(name, query) ? page : _firstMatchingView(page, query);
+        if (hit) { [matches addObject:name]; hits[name] = hit; }
+    }
+    _pageNames = matches;
+    [_sidebarTable reloadData];
+
+    NSUInteger keep = current ? [_pageNames indexOfObject:current] : NSNotFound;
+    NSInteger row = (query.length && selectFirst) ? (matches.count ? 0 : -1)
+                  : (keep != NSNotFound ? (NSInteger)keep : (matches.count ? 0 : -1));
+    if (row < 0) {
+        [_sidebarTable deselectAll:nil];
+        for (NSView *sub in [_contentArea.subviews copy]) [sub removeFromSuperview];
+        return;
+    }
+    [_sidebarTable selectRowIndexes:[NSIndexSet indexSetWithIndex:row] byExtendingSelection:NO];
+    [self _showPageAtIndex:row];   // the same row index may now be a different page
+    NSView *hit = hits[_pageNames[row]];
+    if (selectFirst && hit && hit != _pageViews[_pageNames[row]])
+        [hit scrollRectToVisible:hit.bounds];
 }
 
 - (NSView *)_buildPageForName:(NSString *)name {
