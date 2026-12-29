@@ -132,7 +132,11 @@
          NSTextContent=FilePath makes macOS surface it inline at the bottom of
          the Finder context menu when files/folders are selected. Handled by
          AppDelegate openFilesService:userData:error:; NSPortName matches
-         CFBundleName/CFBundleExecutable ("Nextpad++"). -->
+         CFBundleName/CFBundleExecutable ("Nextpad++").
+         Files also get "Edit with Nextpad++" from the Finder Sync extension
+         (Contents/PlugIns/NextpadFinderSync.appex). It sends the paths to the
+         app in a distributed notification instead of through LaunchServices,
+         so it needs no document type claim here. -->
     <key>NSServices</key>
     <array>
         <dict>
