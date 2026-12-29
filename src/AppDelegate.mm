@@ -13,9 +13,33 @@
 #import "NppLangsManager.h"
 #import "EditorView.h"
 #import "ShortcutMapperWindowController.h"
+#include <sys/stat.h>
 
 // Files opened from a folder beyond this count trigger a confirmation.
 static const NSUInteger kFolderOpenConfirmThreshold = 20;
+
+// "Edit with Nextpad++" Finder Sync extension (src/FinderSync/NppFinderSync.mm,
+// which repeats these names). The extension is sandboxed, so LaunchServices will
+// not let it open files in Nextpad++; it posts their paths here instead. Edit
+// notification object: JSON {"app": "<target Nextpad++.app path>", "id": "<request
+// id>", "files": [...]}. Ack notification object: JSON {"app": ..., "id": ...},
+// posted when a request is taken, so the extension stops resending it. Ready
+// notification object: this app's bundle path, posted at launch so the extension
+// can send requests that are not acknowledged yet.
+//
+// Distributed notifications do not identify their sender, so any local process
+// can post an edit request. A request can only open existing regular files in
+// editor tabs, and one with more files than kFolderOpenConfirmThreshold asks
+// first.
+static NSString *const kNppFinderSyncEditNotification  = @"org.nextpadplusplus.mac.FinderSync.edit";
+static NSString *const kNppFinderSyncAckNotification   = @"org.nextpadplusplus.mac.FinderSync.ack";
+static NSString *const kNppFinderSyncReadyNotification = @"org.nextpadplusplus.mac.FinderSync.ready";
+
+/// Symlinks resolved (so /tmp and /private/tmp compare equal), for comparing app paths.
+static NSString *NppCanonicalPath(NSString *path) {
+    if (path.length == 0) return @"";
+    return [NSURL fileURLWithPath:path].URLByResolvingSymlinksInPath.path ?: path;
+}
 
 // ── Unclean-exit detection ──────────────────────────────────────────────────
 // running.marker exists from launch until -applicationWillTerminate:. Finding
@@ -87,6 +111,10 @@ static void NppRecoveryDone(void) {
 @implementation AppDelegate {
     NSMutableArray<NSString *> *_pendingFilePaths;
     BOOL _didFinishLaunching;
+    // Finder Sync requests taken before launch finished, opened after it.
+    NSMutableArray<NSArray<NSString *> *> *_pendingFinderSyncFiles;
+    // Ids of recent Finder Sync requests, so a resent request opens nothing twice.
+    NSMutableOrderedSet<NSString *> *_handledFinderSyncRequests;
 }
 
 - (instancetype)init {
@@ -94,8 +122,26 @@ static void NppRecoveryDone(void) {
     if (self) {
         _windowControllers = [NSMutableArray array];
         _pendingFilePaths  = [NSMutableArray array];
+        _pendingFinderSyncFiles    = [NSMutableArray array];
+        _handledFinderSyncRequests = [NSMutableOrderedSet orderedSet];
+        // Registered here, before launch finishes, so requests from the Finder
+        // Sync extension that arrive during launch are queued, not lost.
+        [[NSDistributedNotificationCenter defaultCenter]
+            addObserver:self selector:@selector(_finderSyncEditRequest:)
+                   name:kNppFinderSyncEditNotification object:nil
+            suspensionBehavior:NSNotificationSuspensionBehaviorDeliverImmediately];
     }
     return self;
+}
+
+- (void)applicationWillFinishLaunching:(NSNotification *)notification {
+    // Tell the Finder Sync extension this copy can take requests; it waits for
+    // this after launching the app with files selected.
+    [[NSDistributedNotificationCenter defaultCenter]
+        postNotificationName:kNppFinderSyncReadyNotification
+                      object:NppCanonicalPath(NSBundle.mainBundle.bundlePath)
+                    userInfo:nil
+          deliverImmediately:YES];
 }
 
 - (void)applicationDidFinishLaunching:(NSNotification *)notification {
@@ -350,6 +396,12 @@ static void NppRecoveryDone(void) {
         // actually visible (issue #63).
         if (files.count > 0) [self.mainWindowController bringWindowForward];
     }
+    // After the launch completes, so a confirmation for a large request is not
+    // shown in the middle of it.
+    for (NSArray<NSString *> *files in _pendingFinderSyncFiles) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self _openFinderSyncFiles:files]; });
+    }
+    [_pendingFinderSyncFiles removeAllObjects];
 
     // ── Initial keyboard focus to the active editor (issue #34) ─────────
     // Without this, the user's first keystrokes after relaunch go nowhere
@@ -657,10 +709,78 @@ static void NppRecoveryDone(void) {
         if (s.length) [paths addObject:s];
     }
     if (paths.count == 0) return;
+    [self _openRequestedPaths:paths];
+}
 
-    // Service can cold-start the app: queue until launch completes, where
-    // applicationDidFinishLaunching drains _pendingFilePaths (with folder
-    // expansion) and surfaces the window.
+/// "Edit with Nextpad++" request from the Finder Sync extension. Several copies
+/// of Nextpad++ with the same bundle id can be running (the installed app and
+/// dev builds), and every one receives the notification, so only the copy whose
+/// bundle path matches "app" acts. Only existing regular files are opened; the
+/// extension offers the item for files only, and folders go through the Service.
+/// The request is acknowledged as soon as it is taken, also while launching.
+- (void)_finderSyncEditRequest:(NSNotification *)note {
+    if (![note.object isKindOfClass:[NSString class]]) return;
+    NSData *data = [(NSString *)note.object dataUsingEncoding:NSUTF8StringEncoding];
+    NSDictionary *request = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+    if (![request isKindOfClass:[NSDictionary class]]) return;
+    NSString *app = request[@"app"];
+    NSString *requestID = request[@"id"];
+    NSArray *files = request[@"files"];
+    if (![app isKindOfClass:[NSString class]] || ![files isKindOfClass:[NSArray class]]) return;
+    NSString *appPath = NppCanonicalPath(NSBundle.mainBundle.bundlePath);
+    if (![NppCanonicalPath(app) isEqualToString:appPath]) return;
+
+    if ([requestID isKindOfClass:[NSString class]] && requestID.length) {
+        NSData *ack = [NSJSONSerialization dataWithJSONObject:@{@"app": appPath, @"id": requestID}
+                                                      options:0 error:nil];
+        if (ack) {
+            [[NSDistributedNotificationCenter defaultCenter]
+                postNotificationName:kNppFinderSyncAckNotification
+                              object:[[NSString alloc] initWithData:ack encoding:NSUTF8StringEncoding]
+                            userInfo:nil
+                  deliverImmediately:YES];
+        }
+        if ([_handledFinderSyncRequests containsObject:requestID]) return;
+        [_handledFinderSyncRequests addObject:requestID];
+        if (_handledFinderSyncRequests.count > 64) [_handledFinderSyncRequests removeObjectAtIndex:0];
+    }
+
+    NSMutableArray<NSString *> *paths = [NSMutableArray array];
+    for (id file in files) {
+        if (![file isKindOfClass:[NSString class]] || ![file isAbsolutePath]) continue;
+        struct stat st;
+        if (stat([file fileSystemRepresentation], &st) != 0 || !S_ISREG(st.st_mode)) continue;
+        [paths addObject:[file stringByStandardizingPath]];
+    }
+    if (paths.count == 0) return;
+    if (!_didFinishLaunching) {
+        [_pendingFinderSyncFiles addObject:paths];
+        return;
+    }
+    [self _openFinderSyncFiles:paths];
+}
+
+/// Opens the files of a Finder Sync request, asking first when there are more
+/// than kFolderOpenConfirmThreshold: any local process can post a request.
+- (void)_openFinderSyncFiles:(NSArray<NSString *> *)paths {
+    if (paths.count > kFolderOpenConfirmThreshold) {
+        NSAlert *alert = [[NSAlert alloc] init];
+        alert.messageText = [NSString stringWithFormat:
+            [[NppLocalizer shared] translate:@"This will open %lu files in new tabs."],
+            (unsigned long)paths.count];
+        [alert addButtonWithTitle:[[NppLocalizer shared] translate:@"Open"]];
+        [alert addButtonWithTitle:[[NppLocalizer shared] translate:@"Cancel"]].keyEquivalent = @"\033";
+        [NSApp activateIgnoringOtherApps:YES];
+        if ([alert runModal] != NSAlertFirstButtonReturn) return;
+    }
+    [self _openRequestedPaths:paths];
+}
+
+/// Shared tail of the Finder Service and Finder Sync handlers. Either can
+/// cold-start the app: queue until launch completes, where
+/// applicationDidFinishLaunching drains _pendingFilePaths (with folder
+/// expansion) and surfaces the window.
+- (void)_openRequestedPaths:(NSArray<NSString *> *)paths {
     if (!_didFinishLaunching) {
         [_pendingFilePaths addObjectsFromArray:paths];
         return;
